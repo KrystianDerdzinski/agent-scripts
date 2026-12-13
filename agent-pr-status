@@ -1,0 +1,24 @@
+#!/bin/zsh
+set -uo pipefail
+
+# Usage: agent-pr-status
+# One line per PR watched by agent-watch-pr: running or stopped, pid, work item, fix attempts, last log line.
+# Follow one live: tail -f ~/.agent-framework/<prId>/log
+
+STATE=~/.agent-framework
+PS=$(ps -axo pid=,command= | grep '[a]gent-watch-pr ')
+
+for d in $STATE/<->(N/); do
+  pr=${d:t}
+  line=$(print -r -- "$PS" | awk -v pr="$pr" '$4 == pr {print $1, $5; exit}')
+  if [[ -n $line ]]; then
+    st="running (pid ${line%% *}, item ${line##* })"
+  else
+    st=stopped
+  fi
+  attempts=""
+  for f in $d/attempts-*(N); do attempts+=" ${${f:t}#attempts-}=$(<$f)"; done
+  last=$([[ -f $d/log ]] && grep -v '^ *$' $d/log | tail -1)
+  print -r -- "PR $pr  $st${attempts:+  attempts:$attempts}"
+  print -r -- "    ${last:-no log yet}"
+done

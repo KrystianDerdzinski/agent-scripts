@@ -1,0 +1,180 @@
+#!/bin/zsh
+set -euo pipefail
+
+# Usage: agent-watch-pr <prId> <work item id>
+# Silent loop, run from the PR's worktree (the implementer starts it there). State and log: ~/.agent-framework/<prId>/
+
+PR=${1:?usage: agent-watch-pr <prId> <work item id>}
+WID=${2:?usage: agent-watch-pr <prId> <work item id>}
+MAIN=master
+REPO=KMD.Elements.Frontend.Shell
+PROJECT=COMBAS
+INTERVAL=600
+MAX_ATTEMPTS=3
+WT=$PWD
+export PATH="${0:A:h}:$PATH"
+STATE=~/.agent-framework/$PR
+URL="https://dev.azure.com/kmddk/$PROJECT/_git/$REPO/pullrequest/$PR"
+mkdir -p "$STATE"
+exec >>"$STATE/log" 2>&1
+
+log() { print -r -- "$(date '+%F %T') $*"; }
+ME=$(az account show --query user.name -o tsv)
+
+# Human comment threads: active, text comment, last comment not written by me. Prints a compact JSON array.
+human_threads() {
+  az devops invoke --area git --resource pullRequestThreads \
+    --route-parameters project=$PROJECT repositoryId=$REPO pullRequestId=$PR \
+    --api-version 7.1 -o json | jq -c --arg me "$ME" '[.value[]
+    | select(.status == "active" and (.isDeleted | not))
+    | select(.comments[0].commentType == "text")
+    | select((.comments | map(select(.isDeleted | not)) | last | .author.uniqueName | ascii_downcase) != ($me | ascii_downcase))
+    | {threadId: .id, file: .threadContext.filePath, line: .threadContext.rightFileStart.line,
+       comments: [.comments[] | select(.isDeleted | not) | {author: .author.displayName, text: .content}]}]'
+}
+
+# Tail of every failed task log of the rejected blocking builds.
+build_failure_logs() {
+  local b r
+  for b in $(print -r -- "$BUILDS" | jq -r '.[] | select(.status == "rejected" or .status == "broken") | .context.buildId // empty'); do
+    print "### Build $b"
+    az devops invoke --area build --resource timeline --route-parameters project=$PROJECT buildId=$b \
+      --api-version 7.1 -o json | jq -r '.records[] | select(.result == "failed" and .type == "Task" and .log != null)
+      | "\(.log.id)\t\(.name)"' | while IFS=$'\t' read -r r name; do
+      print "#### Task: $name"
+      az devops invoke --area build --resource logs --route-parameters project=$PROJECT buildId=$b logId=$r \
+        --api-version 7.1 -o json | jq -r '.value[]' | sed -E 's/^[0-9TZ:.-]+ //' | tail -60
+    done
+  done
+}
+
+# Evidence for the problem, so the agent starts fixing instead of exploring.
+problem_context() {
+  case $1 in
+    "fix build") build_failure_logs ;;
+    "fix conflict") print "Conflicting files (git merge-tree HEAD origin/$MAIN):"
+                    git -C "$WT" merge-tree --write-tree --name-only HEAD "origin/$MAIN" | tail -n +2 ;;
+    "address review comments") print "Human threads (JSON):"; print -r -- "$THREADS" ;;
+  esac
+}
+
+# Same checks as the PR pipeline (pipelines/templates/pr-template.yaml), minus component tests.
+# ponytail: component tests skipped here (slow); CI still runs them.
+gate() {
+  ( cd "$WT" && npx nx format:check --base="origin/$MAIN" \
+    && npx nx affected -t lint,build,test --base="origin/$MAIN" --head=HEAD ) >>"$STATE/gate.log" 2>&1
+}
+
+comment_on_pr() {
+  local f=$(mktemp)
+  jq -n --arg t "$1" '{comments:[{parentCommentId:0,content:$t,commentType:1}],status:1}' >"$f"
+  az devops invoke --area git --resource pullRequestThreads \
+    --route-parameters project=$PROJECT repositoryId=$REPO pullRequestId=$PR \
+    --api-version 7.1 --http-method POST --in-file "$f" -o none || true
+  rm -f "$f"
+}
+
+tag_needs_human() {
+  local tags
+  tags=$(az boards work-item show --id "$WID" --query 'fields."System.Tags"' -o tsv || true)
+  if [[ $tags != *needs-human* ]]; then
+    az boards work-item update --id "$WID" --fields "System.Tags=${tags:+$tags; }needs-human" -o none || true
+  fi
+}
+
+give_up() {
+  log "giving up: $1"
+  comment_on_pr "Agent gave up: $1. Needs a human."
+  tag_needs_human
+  agent-notify "PR !$PR needs a human: $1" "$URL" || true
+  exit 0
+}
+
+run_fix() {
+  local problem=$1 n=0 out result
+  [[ -f $STATE/attempts-$problem ]] && n=$(<"$STATE/attempts-$problem")
+  if (( n >= MAX_ATTEMPTS )); then give_up "$MAX_ATTEMPTS failed attempts on: $problem"; fi
+  print $(( n + 1 )) >"$STATE/attempts-$problem"
+  log "running pr-watcher: $problem (attempt $(( n + 1 )))"
+  git -C "$WT" fetch -q origin || true
+  local ctx=$(problem_context "$problem" 2>&1 | head -c 20000)
+  out=$(cd "$WT" && copilot --agent pr-watcher --model claude-opus-5.5 --no-ask-user --no-color -s \
+    -p "PR $PR, work item $WID, problem: $problem
+
+Evidence collected by the watcher script (start from this; fetch more only if it is not enough):
+$ctx" \
+    --allow-tool 'shell(git:*)' --allow-tool 'shell(az:*)' --allow-tool 'shell(npx:*)' --allow-tool 'shell(npm:*)' \
+    --allow-tool 'write' --allow-tool 'azure-devops' \
+    --deny-tool 'shell(git push)' --deny-tool 'shell(git rebase)' --deny-tool 'shell(rm)' \
+    --deny-tool 'azure-devops(repo_pull_request_write)' \
+    2>&1 || true)
+  print -r -- "$out" >>"$STATE/copilot-${problem// /-}.log"
+  result=$(print -r -- "$out" | sed '/^[[:space:]]*$/d' | tail -1 | tr -d '[:space:]')
+  log "pr-watcher result: $result"
+  if [[ $result == SPEC_CHANGE ]]; then give_up "a review comment changes the spec"; fi
+  # Copilot may not push (rule patterns can't tell a plain push from a force push), so the script does,
+  # and only when the local checks are green. A red gate leaves the commits local; the attempt counts as failed.
+  local branch=$(git -C "$WT" rev-parse --abbrev-ref HEAD)
+  if [[ $result == FIXED && $branch != $MAIN && -n $(git -C "$WT" log --oneline "@{u}..HEAD" 2>/dev/null) ]]; then
+    if gate; then
+      git -C "$WT" push origin "HEAD:refs/heads/$branch" && log "pushed $branch"
+    else
+      log "gate red, not pushing (see gate.log)"
+    fi
+  fi
+}
+
+while true; do
+  if ! PRJ=$(az repos pr show --id "$PR" -o json); then
+    log "az failed, retrying next round"; sleep $INTERVAL; continue
+  fi
+  STATUS=$(print -r -- "$PRJ" | jq -r .status)
+  if [[ $STATUS != active ]]; then log "PR is $STATUS, exiting"; exit 0; fi
+  MERGE=$(print -r -- "$PRJ" | jq -r .mergeStatus)
+
+  # Only blocking Build policies count; reviewer policies stay pending until humans act.
+  BUILDS=$(az repos pr policy list --id "$PR" -o json | jq '[.[]
+    | select(.configuration.isBlocking and .configuration.type.displayName == "Build")]')
+  # Expired builds show as "queued" but never re-run on their own.
+  for e in $(print -r -- "$BUILDS" | jq -r '.[] | select(.context.isExpired) | .evaluationId'); do
+    log "build policy expired, re-queuing"
+    az repos pr policy queue --id "$PR" --evaluation-id "$e" -o none || true
+  done
+  NBUILDS=$(print -r -- "$BUILDS" | jq length)
+  REJECTED=$(print -r -- "$BUILDS" | jq '[.[] | select(.status == "rejected" or .status == "broken")] | length')
+  PENDING=$(print -r -- "$BUILDS" | jq '[.[] | select(.status != "approved" and .status != "notApplicable")] | length')
+  THREADS=$(human_threads || print '[]')
+  COMMENTS=$(print -r -- "$THREADS" | jq length)
+
+  if [[ $MERGE == conflicts ]]; then
+    rm -f "$STATE/notified"; run_fix "fix conflict"
+  else
+    rm -f "$STATE/attempts-fix conflict"
+  fi
+
+  if (( REJECTED > 0 )); then
+    rm -f "$STATE/notified"; run_fix "fix build"
+  elif (( PENDING == 0 )); then
+    # Attempts survive while builds are queued or running, so a fix that keeps failing still reaches the limit.
+    rm -f "$STATE/attempts-fix build"
+  fi
+
+  if (( COMMENTS > 0 )); then
+    rm -f "$STATE/notified"; run_fix "address review comments"
+  else
+    rm -f "$STATE/attempts-address review comments"
+  fi
+
+  if [[ $MERGE != conflicts ]] && (( NBUILDS > 0 && REJECTED == 0 && PENDING == 0 && COMMENTS == 0 )); then
+    if [[ ! -f $STATE/notified ]]; then
+      touch "$STATE/notified"
+      log "green, notifying"
+      agent-notify "PR !$PR ready for review" "$URL"
+    fi
+  elif [[ -f $STATE/notified ]]; then
+    rm -f "$STATE/notified"
+    log "no longer green (merge $MERGE, builds rejected $REJECTED / pending $PENDING, comments $COMMENTS)"
+  fi
+
+  sleep $INTERVAL
+done

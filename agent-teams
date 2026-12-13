@@ -1,0 +1,27 @@
+#!/bin/zsh
+set -euo pipefail
+
+# Usage: agent-teams <email> <url> "<text>"
+# Opens a Teams chat with <email> and puts a rich-text message (clickable link) on the clipboard. User pastes (Cmd+V) and presses Enter.
+EMAIL=${1:?usage: agent-teams <email> <url> "<text>"}
+URL=${2:?}
+TEXT=${3:?}
+
+esc() { print -r -- "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+print -r -- "<p><a href=\"$(esc "$URL")\">$(esc "$URL")</a></p><p>$(esc "$TEXT")</p>" \
+  | textutil -stdin -format html -convert rtf -stdout \
+  | pbcopy -Prefer rtf
+
+open "msteams:/l/chat/0/0?users=$EMAIL&message=..."
+# Needs Accessibility permission for the app running this script.
+# The prefilled placeholder puts focus in the compose box; select-all + paste replaces it with the rich message.
+sleep 4
+osascript -e 'tell application "Microsoft Teams" to activate' \
+  -e 'delay 1' \
+  -e 'tell application "System Events"' \
+  -e 'keystroke "a" using command down' \
+  -e 'delay 0.3' \
+  -e 'keystroke "v" using command down' \
+  -e 'end tell'
+print "Message pasted in Teams. Press Enter to send."

@@ -1,0 +1,67 @@
+#!/bin/zsh
+set -euo pipefail
+
+# Usage: agent-implement [work item id]
+# Run from the main clone. Creates a worktree + branch and opens the implementer agent in it.
+# Without an id: picks the top free item (tag `ready for implementation`, not waiting/needs-human,
+# open, assigned to me or unassigned, no branch yet), in backlog order.
+
+MAIN=master
+ROOT=$(git rev-parse --show-toplevel)
+REPO=$(basename "$ROOT")
+git -C "$ROOT" fetch origin
+
+has_branch() { [[ -n $(git -C "$ROOT" branch -a --list "*/$1-*") ]]; }
+
+ID=${1:-}
+if [[ -z $ID ]]; then
+  CANDIDATES=($(az boards query -o tsv --query '[].id' --wiql "SELECT [System.Id] FROM WorkItems
+    WHERE [System.TeamProject] = 'COMBAS'
+      AND [System.Tags] CONTAINS 'ready for implementation'
+      AND NOT [System.Tags] CONTAINS 'waiting for input'
+      AND NOT [System.Tags] CONTAINS 'needs-human'
+      AND [System.State] NOT IN ('Closed', 'Removed', 'Resolved', 'Done')
+      AND ([System.AssignedTo] = @Me OR [System.AssignedTo] = '')
+    ORDER BY [Microsoft.VSTS.Common.StackRank] ASC, [System.CreatedDate] ASC"))
+  for c in $CANDIDATES; do
+    if ! has_branch "$c"; then ID=$c; break; fi
+  done
+
+  WAITING=($(az boards query -o tsv --query '[].id' --wiql "SELECT [System.Id] FROM WorkItems
+    WHERE [System.TeamProject] = 'COMBAS'
+      AND [System.Tags] CONTAINS 'waiting for input'
+      AND [System.State] NOT IN ('Closed', 'Removed', 'Resolved', 'Done')
+      AND ([System.AssignedTo] = @Me OR [System.AssignedTo] = '')
+    ORDER BY [System.ChangedDate] DESC"))
+  if (( ${#WAITING} )); then
+    print "Waiting for input:"
+    for w in $WAITING; do print "  https://dev.azure.com/kmddk/COMBAS/_workitems/edit/$w"; done
+  fi
+
+  [[ -n $ID ]] || { print "No free work item tagged 'ready for implementation'."; exit 1; }
+  print "Picked work item $ID"
+fi
+
+TYPE=$(az boards work-item show --id "$ID" --query 'fields."System.WorkItemType"' -o tsv)
+TITLE=$(az boards work-item show --id "$ID" --query 'fields."System.Title"' -o tsv)
+
+if [[ $TYPE == Bug ]]; then PREFIX=bugfix; else PREFIX=feature; fi
+WORDS=(${=${(L)TITLE//[^a-zA-Z0-9]/ }})
+SLUG=${(j:-:)WORDS[1,4]}
+BRANCH="$PREFIX/$ID-$SLUG"
+WT="$ROOT/../$REPO-wt/$BRANCH"
+
+if [[ ! -d $WT ]]; then
+  git -C "$ROOT" worktree add "$WT" -b "$BRANCH" "origin/$MAIN"
+fi
+cd "$WT"
+
+# ponytail: share the main clone's node_modules; run `npm ci` here instead if the branch changes dependencies
+[[ -e node_modules || ! -d $ROOT/node_modules ]] || ln -s "$ROOT/node_modules" node_modules
+
+print "Worktree: $PWD"
+print "Branch:   $BRANCH"
+# --yolo: no approval prompts; the agent still asks when its instructions say so. Deny rules win over --yolo.
+exec copilot --agent implementer --model claude-opus-5.5 --yolo \
+  --deny-tool 'shell(rm)' --deny-tool 'shell(git rebase)' --deny-tool 'azure-devops(repo_pull_request_write)' \
+  -i "Implement work item $ID"

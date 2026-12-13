@@ -1,0 +1,16 @@
+#!/bin/zsh
+set -euo pipefail
+
+# Usage: agent-notify "<text>" "<url>"
+TEXT=${1:?usage: agent-notify "<text>" "<url>"}
+URL=${2:-}
+
+mkdir -p ~/.agent-framework
+print -r -- "$(date '+%F %T') $TEXT $URL" >> ~/.agent-framework/notify.log
+
+if command -v terminal-notifier >/dev/null; then
+  terminal-notifier -title "Agent framework" -message "$TEXT" ${URL:+-open "$URL"}
+else
+  # ponytail: osascript notifications are not clickable; install terminal-notifier for a click-through link
+  osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "Agent framework"' -e 'end run' -- "$TEXT"
+fi

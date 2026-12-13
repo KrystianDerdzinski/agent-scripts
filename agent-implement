@@ -1,0 +1,171 @@
+#!/bin/zsh
+set -euo pipefail
+
+# Usage: agent-implement [parent work item id]
+# Phase 3. Run from the main clone. One run = one parent = one PR.
+# Without an id: picks the top eligible parent (started ones first, then StackRank).
+# Loops one headless implementer session per Task, then one final review session that opens the PR.
+
+MAIN=master
+ROOT=$(git rev-parse --show-toplevel)
+REPO=$(basename "$ROOT")
+ORG_URL=https://dev.azure.com/kmddk/COMBAS
+git -C "$ROOT" fetch origin
+
+item()     { az boards work-item show --id "$1" --expand relations -o json; }
+tags()     { jq -r '.fields["System.Tags"] // ""' <<<"$1"; }
+has_tag()  { [[ "; $(tags "$1");" == *"; $2;"* ]]; }
+rel_ids()  { jq -r --arg r "$2" '.relations // [] | .[] | select(.rel == $r) | .url | split("/")[-1]' <<<"$1"; }
+# ponytail: PR found via the parent's "Pull Request" artifact link (implementer passes --work-items <parentId>), so it survives branch deletion after merge
+pr_id()    { jq -r '[.relations // [] | .[] | select(.attributes.name == "Pull Request") | .url | split("%2F")[-1]][0] // empty' <<<"$1"; }
+link()     { print "$ORG_URL/_workitems/edit/$1"; }
+
+# Prints "<id> <state> <stackRank> <predecessor ids...>" per child Task, Removed ones skipped, sorted by StackRank.
+tasks() {
+  local id t
+  for id in $(rel_ids "$1" System.LinkTypes.Hierarchy-Forward); do
+    t=$(item "$id")
+    [[ $(jq -r '.fields["System.WorkItemType"]' <<<"$t") == Task ]] || continue
+    [[ $(jq -r '.fields["System.State"]' <<<"$t") != Removed ]] || continue
+    print -r -- "$id $(jq -r '.fields["System.State"], (.fields["Microsoft.VSTS.Common.StackRank"] // 1e18)' <<<"$t" | tr '\n' ' ')$(rel_ids "$t" System.LinkTypes.Dependency-Reverse | tr '\n' ' ')"
+  done | sort -k3 -g
+}
+
+state_of() { az boards work-item show --id "$1" --query 'fields."System.State"' -o tsv; }
+
+remote_branch() { git -C "$ROOT" branch -r --list "origin/*/$1-*" | head -1 | sed 's#^ *origin/##'; }
+
+# Refusal reason for a parent, empty when eligible. Sets PR when one exists.
+gate() {
+  local j=$1
+  PR=$(pr_id "$j")
+  has_tag "$j" "ready for implementation" || { print "missing tag 'ready for implementation'"; return; }
+  ! has_tag "$j" needs-human              || { print "has tag 'needs-human'"; return; }
+  ! has_tag "$j" "waiting for input"      || { print "has tag 'waiting for input'"; return; }
+  [[ -z $PR ]]                            || { print "PR exists: $ORG_URL/_git/$REPO/pullrequest/$PR"; return; }
+  [[ -n $(rel_ids "$j" System.LinkTypes.Hierarchy-Forward) && -n $(tasks "$j") ]] \
+    || { print "no Tasks: run /refine-technical $2 first"; return; }
+}
+
+ID=${1:-}
+if [[ -z $ID ]]; then
+  CANDIDATES=($(az boards query -o tsv --query '[].id' --wiql "SELECT [System.Id] FROM WorkItems
+    WHERE [System.TeamProject] = 'COMBAS'
+      AND [System.WorkItemType] <> 'Task'
+      AND [System.Tags] CONTAINS 'ready for implementation'
+      AND NOT [System.Tags] CONTAINS 'waiting for input'
+      AND NOT [System.Tags] CONTAINS 'needs-human'
+      AND [System.State] NOT IN ('Closed', 'Removed', 'Resolved', 'Done')
+      AND ([System.AssignedTo] = @Me OR [System.AssignedTo] = '')
+    ORDER BY [Microsoft.VSTS.Common.StackRank] ASC, [System.CreatedDate] ASC"))
+  # Started parents (branch exists) first, then new ones; StackRank order within each group.
+  STARTED=(); NEW=()
+  for c in $CANDIDATES; do
+    if [[ -n $(remote_branch "$c") ]]; then STARTED+=$c; else NEW+=$c; fi
+  done
+  for c in $STARTED $NEW; do
+    if [[ -z $(gate "$(item "$c")" "$c") ]]; then ID=$c; break; fi
+  done
+
+  WAITING=($(az boards query -o tsv --query '[].id' --wiql "SELECT [System.Id] FROM WorkItems
+    WHERE [System.TeamProject] = 'COMBAS'
+      AND [System.Tags] CONTAINS 'waiting for input'
+      AND [System.State] NOT IN ('Closed', 'Removed', 'Resolved', 'Done')
+      AND ([System.AssignedTo] = @Me OR [System.AssignedTo] = '')
+    ORDER BY [System.ChangedDate] DESC"))
+  if (( ${#WAITING} )); then
+    print "Waiting for input:"
+    for w in $WAITING; do print "  $(link $w)"; done
+  fi
+
+  [[ -n $ID ]] || { print "No eligible parent tagged 'ready for implementation'."; exit 1; }
+  print "Picked work item $ID"
+fi
+
+PARENT=$(item "$ID")
+REASON=$(gate "$PARENT" "$ID")
+[[ -z $REASON ]] || { print "Work item $ID: $REASON"; exit 1; }
+
+BRANCH=$(remote_branch "$ID")
+if [[ -z $BRANCH ]]; then
+  TYPE=$(jq -r '.fields["System.WorkItemType"]' <<<"$PARENT")
+  TITLE=$(jq -r '.fields["System.Title"]' <<<"$PARENT")
+  if [[ $TYPE == Bug ]]; then PREFIX=bugfix; else PREFIX=feature; fi
+  SLUG=$(copilot --model claude-haiku-4.5 -s --no-custom-instructions -p "Turn this work item title into a git branch slug: 2-5 lowercase kebab-case words naming the core change (the component/feature and what changes). Drop bracketed category prefixes like [Component improvement], [New component], [Component Placeholder], [Bug] and filler words (allow, to, the, should, be able, add, support). Output only the slug.
+
+Title: $TITLE" 2>/dev/null) || true
+  # ponytail: fallback when copilot fails — title minus [category] prefixes, first 4 words
+  [[ $SLUG == *[a-zA-Z0-9]* ]] || SLUG=$(sed 's/\[[^]]*\]//g' <<<"$TITLE" | awk '{print $1,$2,$3,$4}')
+  SLUG=$(print -r -- "${(L)SLUG}" | tr -cs 'a-z0-9' '-' | cut -c1-50 | sed 's/^-*//; s/-*$//')
+  BRANCH="$PREFIX/$ID-$SLUG"
+fi
+WT="$ROOT/../$REPO-wt/$BRANCH"
+
+if [[ ! -d $WT ]]; then
+  if git -C "$ROOT" show-ref -q --verify "refs/heads/$BRANCH"; then
+    git -C "$ROOT" worktree add "$WT" "$BRANCH"
+  elif git -C "$ROOT" show-ref -q --verify "refs/remotes/origin/$BRANCH"; then
+    git -C "$ROOT" worktree add --track -b "$BRANCH" "$WT" "origin/$BRANCH"
+  else
+    git -C "$ROOT" worktree add "$WT" -b "$BRANCH" "origin/$MAIN"
+  fi
+fi
+cd "$WT"
+
+# ponytail: share the main clone's node_modules; run `npm ci` here instead if the branch changes dependencies
+[[ -e node_modules || ! -d $ROOT/node_modules ]] || ln -s "$ROOT/node_modules" node_modules
+
+print "Worktree: $PWD"
+print "Branch:   $BRANCH"
+
+run() {
+  print "\n=== $1"
+  # --yolo: no approval prompts. Deny rules win over --yolo. Headless: phase 3 never asks.
+  copilot --agent implementer --model claude-opus-5.5 --yolo \
+    --deny-tool 'shell(rm)' --deny-tool 'shell(git rebase)' --deny-tool 'azure-devops(repo_pull_request_write)' \
+    -p "$1" || true
+}
+
+LAST=""
+while true; do
+  PARENT=$(item "$ID")
+
+  if has_tag "$PARENT" needs-human; then
+    print "Stopped: needs-human on $(link $ID)${LAST:+, see Task $(link $LAST)}"; exit 1
+  fi
+  if [[ $LAST == final ]]; then
+    PR=$(pr_id "$PARENT")
+    [[ -n $PR ]] || { print "Final session ended without a PR. Re-run 'agent-implement $ID' to resume."; exit 1; }
+    print "PR: $ORG_URL/_git/$REPO/pullrequest/$PR"; exit 0
+  fi
+  if [[ -n $LAST && $(state_of "$LAST") != Closed ]]; then
+    print "Task $(link $LAST) is still open (crash or abort). Re-run 'agent-implement $ID' to resume."; exit 1
+  fi
+
+  TASKS=("${(@f)$(tasks "$PARENT")}")
+  NEXT=""; OPEN=()
+  for line in $TASKS; do
+    parts=(${=line}); tid=$parts[1]; st=$parts[2]; preds=($parts[4,-1])
+    if [[ $st == Closed ]]; then continue; fi
+    OPEN+=$tid
+    if [[ -n $NEXT ]]; then continue; fi
+    ok=1
+    for p in $preds; do
+      if [[ $(state_of "$p") != Closed ]]; then ok=0; break; fi
+    done
+    if (( ok )); then NEXT=$tid; fi
+  done
+
+  if (( ${#OPEN} == 0 )); then
+    LAST=final; run "Final review of work item $ID"
+  elif [[ -n $NEXT ]]; then
+    LAST=$NEXT; run "Implement Task $NEXT of work item $ID"
+  else
+    STUCK=${(j:, :)OPEN}
+    T=$(tags "$PARENT")
+    az boards work-item update --id "$ID" -o none \
+      --fields "System.Tags=${T:+$T; }needs-human" \
+      --discussion "agent-implement: open Tasks $STUCK have no unblocked Task (a cycle, or a Predecessor outside this item)."
+    print "Stuck: no unblocked Task among $STUCK. Added needs-human on $(link $ID)."; exit 1
+  fi
+done
