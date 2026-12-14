@@ -6,10 +6,13 @@ set -euo pipefail
 # Without an id: picks the top eligible parent (started ones first, then StackRank).
 # Loops one headless implementer session per Task, then one final review session that opens the PR.
 
-MAIN=master
+CONFIG=${0:A:h}/agent-config
+MAIN=$("$CONFIG" main)
+ORG=$("$CONFIG" org)
+PROJECT=$("$CONFIG" project)
+REPO=$("$CONFIG" repo)
 ROOT=$(git rev-parse --show-toplevel)
-REPO=$(basename "$ROOT")
-ORG_URL=https://dev.azure.com/kmddk/COMBAS
+ORG_URL=https://dev.azure.com/$ORG/$PROJECT
 git -C "$ROOT" fetch origin
 
 item()     { az boards work-item show --id "$1" --expand relations -o json; }
@@ -50,7 +53,7 @@ gate() {
 ID=${1:-}
 if [[ -z $ID ]]; then
   CANDIDATES=($(az boards query -o tsv --query '[].id' --wiql "SELECT [System.Id] FROM WorkItems
-    WHERE [System.TeamProject] = 'COMBAS'
+    WHERE [System.TeamProject] = '$PROJECT'
       AND [System.WorkItemType] <> 'Task'
       AND [System.Tags] CONTAINS 'ready for implementation'
       AND NOT [System.Tags] CONTAINS 'waiting for input'
@@ -68,7 +71,7 @@ if [[ -z $ID ]]; then
   done
 
   WAITING=($(az boards query -o tsv --query '[].id' --wiql "SELECT [System.Id] FROM WorkItems
-    WHERE [System.TeamProject] = 'COMBAS'
+    WHERE [System.TeamProject] = '$PROJECT'
       AND [System.Tags] CONTAINS 'waiting for input'
       AND [System.State] NOT IN ('Closed', 'Removed', 'Resolved', 'Done')
       AND ([System.AssignedTo] = @Me OR [System.AssignedTo] = '')

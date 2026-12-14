@@ -6,20 +6,24 @@ set -euo pipefail
 
 PR=${1:?usage: agent-watch-pr <prId> <work item id>}
 WID=${2:?usage: agent-watch-pr <prId> <work item id>}
-MAIN=master
-REPO=KMD.Elements.Frontend.Shell
-PROJECT=COMBAS
+CONFIG=${0:A:h}/agent-config
+MAIN=$("$CONFIG" main)
+ORG=$("$CONFIG" org)
+REPO=$("$CONFIG" repo)
+PROJECT=$("$CONFIG" project)
+GATE=$("$CONFIG" gate)
 INTERVAL=600
 MAX_ATTEMPTS=3
 WT=$PWD
 export PATH="${0:A:h}:$PATH"
 STATE=~/.agent-framework/$PR
-URL="https://dev.azure.com/kmddk/$PROJECT/_git/$REPO/pullrequest/$PR"
+URL="https://dev.azure.com/$ORG/$PROJECT/_git/$REPO/pullrequest/$PR"
 mkdir -p "$STATE"
 exec >>"$STATE/log" 2>&1
 
 log() { print -r -- "$(date '+%F %T') $*"; }
 ME=$(az account show --query user.name -o tsv)
+log "watching (pid $$)"
 
 # Human comment threads: active, text comment, last comment not written by me. Prints a compact JSON array.
 human_threads() {
@@ -61,8 +65,7 @@ problem_context() {
 # Same checks as the PR pipeline (pipelines/templates/pr-template.yaml), minus component tests.
 # ponytail: component tests skipped here (slow); CI still runs them.
 gate() {
-  ( cd "$WT" && npx nx format:check --base="origin/$MAIN" \
-    && npx nx affected -t lint,build,test --base="origin/$MAIN" --head=HEAD ) >>"$STATE/gate.log" 2>&1
+  ( cd "$WT" && zsh -c "${GATE//\{main\}/$MAIN}" ) >>"$STATE/gate.log" 2>&1
 }
 
 comment_on_pr() {
@@ -133,8 +136,10 @@ while true; do
   MERGE=$(print -r -- "$PRJ" | jq -r .mergeStatus)
 
   # Only blocking Build policies count; reviewer policies stay pending until humans act.
-  BUILDS=$(az repos pr policy list --id "$PR" -o json | jq '[.[]
-    | select(.configuration.isBlocking and .configuration.type.displayName == "Build")]')
+  if ! BUILDS=$(az repos pr policy list --id "$PR" -o json | jq '[.[]
+    | select(.configuration.isBlocking and .configuration.type.displayName == "Build")]'); then
+    log "az failed, retrying next round"; sleep $INTERVAL; continue
+  fi
   # Expired builds show as "queued" but never re-run on their own.
   for e in $(print -r -- "$BUILDS" | jq -r '.[] | select(.context.isExpired) | .evaluationId'); do
     log "build policy expired, re-queuing"
