@@ -7,7 +7,7 @@ KEY=${1:?usage: agent-config <key>}
 ROOT=$(git rev-parse --show-toplevel)
 DOC=$ROOT/docs/agents/issue-tracker.md
 [[ -f $DOC ]] || { print -u2 "agent-config: missing $DOC"; exit 1; }
-VALUES=$(sed -n '/<!-- agent-workflow:begin -->/,/<!-- agent-workflow:end -->/p' "$DOC" \
+VALUES=$(tr -d '\r' < "$DOC" | sed -n '/<!-- agent-workflow:begin -->/,/<!-- agent-workflow:end -->/p' \
   | sed -n "s/^$KEY:[[:space:]]*//p")
 [[ -n $VALUES ]] || { print -u2 "agent-config: missing '$KEY' in $DOC"; exit 1; }
 print -r -- "$VALUES"
